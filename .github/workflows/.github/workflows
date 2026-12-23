@@ -1,0 +1,328 @@
+name: HandWar
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - run: |
+          mkdir -p app/src/main/java/com/my/war app/src/main/assets
+          curl -fL -o app/src/main/assets/hand.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx3g\n' > gradle.properties
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "plugins { id 'com.android.application' version '8.7.0' apply false }" > build.gradle
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.my.war'
+            compileSdk 35
+            defaultConfig { applicationId 'com.my.war'; minSdk 28; targetSdk 34; versionCode 1; versionName '1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies {
+            implementation 'com.google.mediapipe:tasks-vision:0.10.14'
+            implementation 'com.google.mediapipe:tasks-core:0.10.14'
+            implementation 'androidx.activity:activity:1.9.3'
+            implementation 'androidx.camera:camera-core:1.3.4'
+            implementation 'androidx.camera:camera-camera2:1.3.4'
+            implementation 'androidx.camera:camera-lifecycle:1.3.4'
+            implementation 'com.google.guava:guava:31.1-android'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <application android:label="HandWar" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+              <activity android:name=".Main" android:exported="true" android:screenOrientation="portrait">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/my/war/Main.java <<'EOF'
+          package com.my.war;
+          import android.graphics.*;
+          import android.view.*;
+          import androidx.activity.ComponentActivity;
+          import androidx.camera.core.*;
+          import androidx.camera.lifecycle.ProcessCameraProvider;
+          import com.google.mediapipe.framework.image.BitmapImageBuilder;
+          import com.google.mediapipe.tasks.core.BaseOptions;
+          import com.google.mediapipe.tasks.vision.core.RunningMode;
+          import com.google.mediapipe.tasks.vision.handlandmarker.*;
+          import java.util.*;
+          import java.util.concurrent.Executors;
+
+          public class Main extends ComponentActivity {
+            HandLandmarker ai; volatile HandLandmarkerResult res;
+
+            protected void onCreate(android.os.Bundle s) {
+              super.onCreate(s);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              setContentView(new Game());
+              if (checkSelfPermission("android.permission.CAMERA") == 0) camera();
+              else requestPermissions(new String[]{"android.permission.CAMERA"}, 1);
+            }
+            public void onRequestPermissionsResult(int c, String[] p, int[] r) {
+              super.onRequestPermissionsResult(c, p, r);
+              if (r.length > 0 && r[0] == 0) camera();
+            }
+            void camera() {
+              ai = HandLandmarker.createFromOptions(this, HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand.task").build())
+                .setRunningMode(RunningMode.LIVE_STREAM).setNumHands(2)
+                .setResultListener((r, in) -> res = r).setErrorListener(e -> {}).build());
+              var future = ProcessCameraProvider.getInstance(this);
+              future.addListener(() -> {
+                try {
+                  ImageAnalysis an = new ImageAnalysis.Builder()
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
+                  an.setAnalyzer(Executors.newSingleThreadExecutor(), img -> {
+                    Matrix m = new Matrix();
+                    m.postRotate(img.getImageInfo().getRotationDegrees()); m.postScale(-1, 1);
+                    Bitmap raw = img.toBitmap();
+                    Bitmap b = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(), m, true);
+                    ai.detectAsync(new BitmapImageBuilder(b).build(), android.os.SystemClock.uptimeMillis());
+                    img.close();
+                  });
+                  future.get().bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, an);
+                } catch (Exception e) { e.printStackTrace(); }
+              }, getMainExecutor());
+            }
+
+            static class H { float x, y, vx, vy; boolean on, fist, pinch; long t; }
+            static class M { float x, z = 1, hp, max, cd, t; int type; }
+            static class Arrow { float x, y, p; boolean strong; }
+
+            class Game extends View {
+              Paint p = new Paint(1); Random rnd = new Random();
+              H[] h = {new H(), new H(), new H()};
+              List<M> mobs = new ArrayList<>(); List<Arrow> arrows = new ArrayList<>(); List<float[]> fx = new ArrayList<>();
+              HandLandmarkerResult seen; long last; float W, H_, hp = 100, spawn, pull, time;
+              int level, left, kills, bow = -1; boolean over;
+              Game() { super(Main.this); }
+
+              void set(H a, float x, float y, boolean fist, boolean pinch) {
+                long now = android.os.SystemClock.uptimeMillis();
+                float dt = Math.max(16, now - a.t) / 1000f;
+                if (a.on) { a.vx = (x - a.x) / dt; a.vy = (y - a.y) / dt; a.x += (x - a.x) * .7f; a.y += (y - a.y) * .7f; }
+                else { a.x = x; a.y = y; a.vx = a.vy = 0; }
+                a.on = true; a.fist = fist; a.pinch = pinch; a.t = now;
+              }
+
+              float d(float ax, float ay, float bx, float by) { return (float) Math.hypot(ax - bx, ay - by); }
+
+              void read() {
+                HandLandmarkerResult r = res;
+                if (r == null || r == seen) return;
+                seen = r;
+                boolean[] used = new boolean[2];
+                int n = Math.min(2, r.landmarks().size());
+                for (int i = 0; i < n; i++) {
+                  var l = r.landmarks().get(i);
+                  float[] x = new float[21], y = new float[21];
+                  for (int k = 0; k < 21; k++) { x[k] = l.get(k).x() * 3; y[k] = l.get(k).y() * 4; }
+                  int folded = 0;
+                  for (int f = 8; f <= 20; f += 4) if (d(x[f], y[f], x[0], y[0]) < d(x[f-2], y[f-2], x[0], y[0]) * 1.1f) folded++;
+                  boolean pinch = folded < 3 && d(x[4], y[4], x[8], y[8]) < d(x[0], y[0], x[9], y[9]) * .4f;
+                  float sx = Math.max(0, Math.min(1, (l.get(9).x() - .1f) / .8f)) * W;
+                  float sy = Math.max(0, Math.min(1, (l.get(9).y() - .15f) / .7f)) * H_;
+                  int s = n == 2 ? (sx < Math.max(0, Math.min(1, (r.landmarks().get(1 - i).get(9).x() - .1f) / .8f)) * W ? 0 : 1)
+                    : (h[1].on && (!h[0].on || d(sx, sy, h[1].x, h[1].y) < d(sx, sy, h[0].x, h[0].y)) ? 1 : 0);
+                  used[s] = true;
+                  set(h[s], sx, sy, folded >= 3, pinch);
+                }
+                for (int s = 0; s < 2; s++) if (!used[s]) h[s].on = false;
+              }
+
+              public boolean onTouchEvent(MotionEvent e) {
+                if (over && e.getActionMasked() == 0) { over = false; hp = 100; level = kills = left = 0; mobs.clear(); }
+                if (e.getActionMasked() == 1) h[2].on = false; else set(h[2], e.getX(), e.getY(), true, false);
+                return true;
+              }
+
+              float s(M m) { return 1 / (1 + m.z * 5); }
+              float size(M m) { return W * .13f * s(m) * (m.type >= 3 ? 2.5f : m.type == 2 ? 1.5f : 1); }
+              float cx(M m) { return W / 2 + m.x * W * .48f * (.3f + .7f * s(m)); }
+              float feet(M m) { return H_ * .33f + H_ * .5f * s(m); }
+              float cy(M m) { return feet(m) - size(m) * (m.type == 1 || m.type == 4 ? 2.4f : 1.3f); }
+
+              void add(int type, float z) {
+                M m = new M(); m.type = type; m.z = z; m.x = rnd.nextFloat() * 1.6f - .8f;
+                m.hp = m.max = type >= 3 ? 25 + level * 4 : (type == 2 ? 5 : 1) + level / 4;
+                mobs.add(m);
+              }
+
+              void damage(M m, float n) {
+                m.hp -= n; m.cd = .35f;
+                for (int i = 0; i < 8; i++) fx.add(new float[]{cx(m), cy(m), rnd.nextFloat() * 700 - 350, rnd.nextFloat() * 700 - 450, .5f});
+                if (m.type < 3) m.z = Math.min(1, m.z + .06f);
+              }
+
+              void update(float dt) {
+                time += dt; read();
+                if (left == 0 && mobs.isEmpty()) {
+                  level++; hp = Math.min(100, hp + 25); left = 4 + level * 2;
+                  if (level % 5 == 0) add(3 + (level / 5 - 1) % 3, 1);
+                }
+                if ((spawn -= dt) < 0 && left > 0) {
+                  spawn = Math.max(.35f, 1.8f - level * .1f); left--;
+                  add(rnd.nextInt(Math.min(3, 1 + level / 2)), 1);
+                }
+                if (bow < 0) for (int i = 0; i < 2; i++) if (h[i].on && h[i].pinch && h[1-i].on && h[1-i].fist) bow = 1 - i;
+                if (bow >= 0) {
+                  H a = h[bow], b = h[1 - bow];
+                  if (!a.on || !b.on) bow = -1;
+                  else if (b.pinch) pull = d(a.x, a.y, b.x, b.y);
+                  else {
+                    if (pull > W * .15f) { Arrow ar = new Arrow(); ar.x = a.x; ar.y = a.y; ar.strong = pull > W * .5f; arrows.add(ar); }
+                    bow = -1;
+                  }
+                }
+                boolean two = two();
+                for (int i = 0; i < 3; i++) {
+                  H a = h[i];
+                  if (bow >= 0 || !a.on || !a.fist || d(0, 0, a.vx, a.vy) < W * 1.1f) continue;
+                  for (M m : mobs)
+                    if (m.cd <= 0 && m.z < (two ? .6f : .4f) && d(a.x, a.y, cx(m), cy(m)) < size(m) + W * (two ? .3f : .18f))
+                      damage(m, two ? 3 : 1);
+                }
+                for (Iterator<Arrow> it = arrows.iterator(); it.hasNext();) {
+                  Arrow a = it.next();
+                  if ((a.p += dt * 4) < 1) continue;
+                  mobs.sort((x, y) -> Float.compare(x.z, y.z));
+                  for (M m : mobs) if (d(a.x, a.y, cx(m), cy(m)) < Math.max(W * .08f, size(m) * 1.2f)) {
+                    damage(m, a.strong ? 4 : 2); if (!a.strong) break;
+                  }
+                  it.remove();
+                }
+                List<M> born = new ArrayList<>();
+                for (Iterator<M> it = mobs.iterator(); it.hasNext();) {
+                  M m = it.next(); m.cd -= dt; m.t += dt;
+                  if (m.hp <= 0) { it.remove(); kills++; continue; }
+                  float speed = m.type >= 3 ? .025f : (.07f + level * .006f) * (m.type == 1 ? 1.5f : m.type == 2 ? .6f : 1);
+                  m.z = Math.max(m.type == 5 ? .6f : .08f, m.z - speed * dt);
+                  if (m.type == 1 || m.type == 4) m.x += Math.sin(m.t * 3) * dt * .5f;
+                  if (m.z <= .08f) hp -= dt * (m.type >= 3 ? 14 : m.type == 2 ? 8 : 4);
+                  if (m.type == 4 && m.t % 4 < dt) hp -= 6;
+                  if (m.type == 5 && m.t % 3 < dt) born.add(m);
+                }
+                for (int i = 0; i < born.size(); i++) add(rnd.nextInt(2), .6f);
+                for (Iterator<float[]> it = fx.iterator(); it.hasNext();) {
+                  float[] f = it.next(); f[0] += f[2] * dt; f[1] += f[3] * dt; f[3] += 1500 * dt;
+                  if ((f[4] -= dt) < 0) it.remove();
+                }
+                if (hp <= 0) over = true;
+              }
+
+              boolean two() { return h[0].on && h[1].on && h[0].fist && h[1].fist && d(h[0].x, h[0].y, h[1].x, h[1].y) < W * .3f; }
+
+              void ball(Canvas c, float x, float y, float r, int color) {
+                p.setShader(new RadialGradient(x - r * .35f, y - r * .4f, r * 1.6f, color, 0xFF07050C, Shader.TileMode.CLAMP));
+                c.drawCircle(x, y, r, p); p.setShader(null);
+              }
+              void line(Canvas c, float x1, float y1, float x2, float y2, float w, int color) {
+                p.setColor(color); p.setStrokeWidth(w); p.setStrokeCap(Paint.Cap.ROUND); c.drawLine(x1, y1, x2, y2, p);
+              }
+              void tri(Canvas c, int color, float... v) {
+                Path t = new Path(); t.moveTo(v[0], v[1]); t.lineTo(v[2], v[3]); t.lineTo(v[4], v[5]); t.close();
+                p.setColor(color); c.drawPath(t, p);
+              }
+
+              void mob(Canvas c, M m) {
+                float r = size(m), x = cx(m), y = cy(m), f = feet(m), a = (float) Math.sin(m.t * 9);
+                int col = new int[]{0xFF5BBF4A, 0xFF9B5CE0, 0xFFC9783A, 0xFFB9443C, 0xFFE0452B, 0xFF3D78E0}[m.type];
+                if (m.cd > .2f) col = 0xFFFFFFFF;
+                p.setColor(0x66000000); c.drawOval(x - r, f - r * .25f, x + r, f + r * .25f, p);
+                if (m.type == 1 || m.type == 4)
+                  for (int k = -1; k <= 1; k += 2) tri(c, col, x, y, x + k * r * 2.6f, y - r * (1.2f * a + .3f), x + k * r * 1.5f, y + r * .7f);
+                else for (int k = -1; k <= 1; k += 2) {
+                  line(c, x + k * r * .4f, y + r * .6f, x + k * r * .55f, f - Math.max(0, k * a) * r * .3f, r * .35f, 0xFF2A1F30);
+                  line(c, x + k * r * .7f, y, x + k * r * 1.35f, y + r * (.5f + k * a * .5f), r * .3f, col);
+                }
+                ball(c, x, y, r, col);
+                float hy = y - r * 1.05f;
+                for (int k = -1; k <= 1; k += 2) tri(c, 0xFFE8DCC0, x + k * r * .25f, hy - r * .4f, x + k * r * .9f, hy - r * 1.1f, x + k * r * .6f, hy);
+                ball(c, x, hy, r * .65f, col);
+                for (int k = -1; k <= 1; k += 2) { p.setColor(0xFFFFE14D); c.drawCircle(x + k * r * .25f, hy - r * .1f, r * .11f, p); }
+                tri(c, 0xFF200810, x - r * .3f, hy + r * .2f, x + r * .3f, hy + r * .2f, x, hy + r * (.35f + .1f * a));
+                if (m.type == 5) line(c, x + r * 1.4f, y - r * 1.5f, x + r * 1.4f, f, r * .12f, 0xFF80E0FF);
+                if (m.type >= 3 || m.hp < m.max) {
+                  line(c, x - r, hy - r * 1.3f, x + r, hy - r * 1.3f, 12, 0xFF331111);
+                  line(c, x - r, hy - r * 1.3f, x - r + 2 * r * Math.max(0, m.hp / m.max), hy - r * 1.3f, 12, 0xFFFF4444);
+                }
+              }
+
+              void sword(Canvas c, float x, float y, float vx, float k) {
+                c.save(); c.rotate(Math.max(-75, Math.min(75, vx / W * 35)), x, y);
+                float len = W * .42f * k, w = W * .03f * k;
+                tri(c, 0xFFDDE8F5, x - w, y - 40, x + w, y - 40, x, y - len - w * 3);
+                line(c, x, y - 40, x, y - len * .75f, w * 2, 0xFFDDE8F5);
+                line(c, x, y - 50, x, y - len, w * .4f, 0xFF8FA6C4);
+                line(c, x - w * 3, y - 30, x + w * 3, y - 30, w, 0xFFFFC940);
+                line(c, x, y - 25, x, y + 55 * k, w * 1.2f, 0xFF6B3E22);
+                c.restore();
+              }
+
+              protected void onDraw(Canvas c) {
+                W = getWidth(); H_ = getHeight();
+                long now = System.nanoTime();
+                float dt = last == 0 ? 0 : Math.min(.05f, (now - last) / 1e9f); last = now;
+                if (!over) update(dt);
+                p.setShader(new LinearGradient(0, 0, 0, H_ * .45f, 0xFF120B2E, 0xFF7A3B5E, Shader.TileMode.CLAMP));
+                c.drawRect(0, 0, W, H_, p); p.setShader(null);
+                ball(c, W * .8f, H_ * .14f, W * .08f, 0xFFFFF2C4);
+                for (int i = 0; i < 5; i++) tri(c, 0xFF241536, W * (i * .25f - .2f), H_ * .38f, W * (i * .25f + .05f), H_ * (.24f + (i % 2) * .05f), W * (i * .25f + .3f), H_ * .38f);
+                p.setShader(new LinearGradient(0, H_ * .37f, 0, H_, 0xFF1C2B1E, 0xFF4A6B3A, Shader.TileMode.CLAMP));
+                c.drawRect(0, H_ * .37f, W, H_, p); p.setShader(null);
+                for (int i = -4; i <= 4; i++) line(c, W / 2 + i * W * .04f, H_ * .37f, W / 2 + i * W * .4f, H_, 4, 0x22FFFFFF);
+                mobs.sort((a, b) -> Float.compare(b.z, a.z));
+                for (M m : mobs) mob(c, m);
+                for (Arrow a : arrows) {
+                  float x = W / 2 + (a.x - W / 2) * a.p, y = H_ + (a.y - H_) * a.p;
+                  line(c, x, y, x + (W / 2 - a.x) * .15f, y + (H_ - a.y) * .15f, a.strong ? 16 : 9, a.strong ? 0xFFFF9B30 : 0xFFE9C98A);
+                }
+                for (float[] f : fx) { p.setColor(0xFFFF5A5A); c.drawCircle(f[0], f[1], 9, p); }
+                if (bow >= 0) {
+                  H a = h[bow], b = h[1 - bow];
+                  float r = W * .2f;
+                  p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(18); p.setColor(0xFFB5763A);
+                  c.drawArc(a.x - r, a.y - r * .4f, a.x + r, a.y + r * 1.2f, 195, 150, false, p);
+                  p.setStrokeWidth(4); p.setColor(0x99FFFFFF); c.drawCircle(a.x, a.y, 45, p);
+                  p.setStyle(Paint.Style.FILL);
+                  for (int k = -1; k <= 1; k += 2) line(c, a.x + k * r * .96f, a.y + r * .2f, b.x, b.y, 4, 0xFFEEEEEE);
+                  line(c, b.x, b.y, a.x, a.y, 10, 0xFFE9C98A);
+                } else {
+                  if (two()) sword(c, (h[0].x + h[1].x) / 2, (h[0].y + h[1].y) / 2, (h[0].vx + h[1].vx) / 2, 1.6f);
+                  else for (int i = 0; i < 2; i++) if (h[i].on && h[i].fist) sword(c, h[i].x, h[i].y, h[i].vx, 1);
+                  if (h[2].on) sword(c, h[2].x, h[2].y, h[2].vx, 1);
+                }
+                for (int i = 0; i < 2; i++) if (h[i].on) ball(c, h[i].x, h[i].y, W * .045f, h[i].pinch ? 0xFFFFD24D : 0xFFE8B590);
+                line(c, 40, 60, W - 40, 60, 30, 0xFF331111);
+                line(c, 40, 60, 40 + (W - 80) * Math.max(0, hp) / 100, 60, 30, 0xFF45D96B);
+                p.setColor(Color.WHITE); p.setTextAlign(Paint.Align.CENTER); p.setTextSize(W * .05f);
+                c.drawText("Рівень " + level + "   Вбито " + kills + (level % 5 == 0 ? "   БОС!" : ""), W / 2, 140, p);
+                p.setTextSize(W * .035f);
+                c.drawText("Кулак = меч · два кулаки разом = дворучний · кулак + щіпка = лук", W / 2, H_ - 40, p);
+                if (over) { p.setTextSize(W * .09f); c.drawText("Кінець! Тапни ще раз", W / 2, H_ / 2, p); }
+                postInvalidateOnAnimation();
+              }
+            }
+          }
+          EOF
+      - name: build
+        run: |
+          gradle assembleDebug --console=plain > log.txt 2>&1 && exit 0
+          cat log.txt
+          grep -A3 "error:" log.txt | head -10 | while IFS= read -r line; do echo "::error::$line"; done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with: { name: HandWar, path: app/build/outputs/apk/debug/app-debug.apk }
